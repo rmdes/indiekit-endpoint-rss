@@ -5,9 +5,9 @@
 **Package:** `@rmdes/indiekit-endpoint-rss`
 **Version:** see `package.json` (do not duplicate it here — it drifts)
 **Type:** Indiekit endpoint plugin
-**Purpose:** RSS/Atom/JSON feed aggregator with MongoDB caching and frontend display
+**Purpose:** RSS/Atom/JSON feed aggregator that publishes what it reads as open data, or as posts
 
-This plugin aggregates multiple RSS/Atom/JSON feeds, caches them in MongoDB, and provides both an admin dashboard and public JSON API. It supports background sync with configurable intervals, feed management (add/remove/enable/disable), and automatic cleanup of old items.
+This plugin aggregates multiple RSS/Atom/JSON feeds, caches them in the database, and provides an admin dashboard, a public JSON API, a JSON Feed and an OPML list. It supports background sync with configurable intervals, feed management (add/remove/enable/disable), and automatic cleanup of old items.
 
 ## Architecture
 
@@ -16,13 +16,13 @@ This plugin aggregates multiple RSS/Atom/JSON feeds, caches them in MongoDB, and
 ```
 Background Sync Timer (every N minutes)
     ↓
-sync.js (runSync) → Fetch enabled feeds from MongoDB
+sync.js (runSync) → Fetch enabled feeds from the database
     ↓
 RssClient.fetchFeed() → Parse RSS/Atom/JSON (supports FreshRSS Google Reader API)
     ↓
 Transform items → Normalize to common schema
     ↓
-Upsert to rssItems collection (dedup by feedId + guid)
+Insert the items rssItems does not have (dedup by feedId + guid)
     ↓
 Update feed metadata (lastFetchedAt, itemCount, errors)
     ↓
@@ -45,6 +45,8 @@ Prune old items (older than retentionDays)
 - `GET /api/items` - Paginated feed items (query: page, limit, feedId, includeContent)
 - `GET /api/items/:id` - Get single item by ID
 - `GET /api/status` - Sync status and stats
+- `GET /feed.json` - Newest items as JSON Feed (query: limit)
+- `GET /subscriptions.opml` - Enabled feeds as OPML
 
 ## Key Files
 
@@ -54,7 +56,7 @@ Prune old items (older than retentionDays)
   built once per instance and memoized — Indiekit reads both getters twice while
   mounting, so a router built on every read registers every handler twice
 - Default mount path: `/rssapi`
-- Adds MongoDB collections: `rssFeeds`, `rssItems`
+- Adds collections `rssFeeds` and `rssItems`, and declares their indexes (Indiekit creates them from 1.0.0-beta.33)
 - Stores config in `application.rssConfig` for controller access
 - Starts background sync via `startSync()`; `destroy()` calls `stopSync()`, which
   clears both the recurring interval and the 10s initial-sync timeout
@@ -62,12 +64,12 @@ Prune old items (older than retentionDays)
 ### lib/sync.js
 Core background sync logic:
 - `startSync()` - Initializes recurring sync with interval (default: 15 minutes)
-- `runSync()` - Single sync cycle (fetch all enabled feeds, upsert items, prune old data)
-- `syncFeed()` - Sync a single feed (fetch, parse, upsert items, update metadata)
-- `createIndexes()` - Ensure MongoDB indexes on feeds and items
+- `runSync()` - Single sync cycle (fetch all enabled feeds, insert new items, publish, prune old data)
+- `syncFeed()` - Sync a single feed (fetch, parse, insert new items, update metadata)
 - `normalizeLegacyFeedDates()` - Rewrite pre-1.0.17 `addedAt` Date values as ISO strings
+- `normalizeLegacyItemDates()` - Rewrite pre-1.3.0 `pubDate` Date values as ISO strings
 - `stopSync()` - Clear both the recurring interval and the initial-sync timeout
-- `pruneOldItems()` - Delete items older than `retentionDays` (default: 30), except the newest `minItemsPerFeed` of each feed (default: 10)
+- `pruneOldItems()` - Delete items older than `retentionDays` (default: 30), except published items and the newest of each feed (`retentionFloor()`: the larger of `minItemsPerFeed` and `maxItemsPerFeed`)
 - `processFeedsWithLimit()` - Concurrency-limited feed processing (default: 3 concurrent)
 
 **Sync State:**
@@ -90,19 +92,26 @@ RSS/Atom/JSON feed parser using `rss-parser`:
 
 ### lib/utils.js
 Formatting and sanitization utilities:
-- `formatItem()` - Convert MongoDB item to API response (strips HTML, truncates description)
-- `formatFeed()` - Convert MongoDB feed to API response
+- `formatItem()` - Convert stored item to API response (strips HTML, truncates description)
+- `formatFeed()` - Convert stored feed to API response
 - `sanitizeHtml()` - Strip dangerous tags, keep basic formatting (p, a, strong, etc.)
 - `stripHtml()` - Remove all HTML tags
 - `truncateText()` - Truncate to N chars with ellipsis
 - `toISO()` - Convert Date objects to ISO strings (handles old MongoDB data)
 - `isValidUrl()` / `normalizeUrl()` - URL validation and normalization
+- `publicUrl()` - Feed address without its password or key, for public lists
+
+### lib/open-formats.js
+`jsonFeed()` and `opml()`. Links are http(s) only and re-encoded, because feeds are written by other people.
+
+### lib/storage/id.js
+`newId()` and `toId()`, see [Database](#database)
 
 ### lib/controllers/
 **dashboard.js:**
 - `get()` - Render admin dashboard with feeds, recent items, sync state
 - `sync()` - Trigger manual sync (POST + redirect with flash messages)
-- `clearResync()` - Clear all items, re-sync all feeds
+- `clearResync()` - Clear the items that were not published as posts, re-sync all feeds
 
 **feeds.js:**
 - `list()` - Get all feeds (public)
@@ -124,20 +133,26 @@ I18n strings for UI (title, labels, errors, success messages)
 ### views/
 Nunjucks templates for admin dashboard (not public-facing)
 
-## MongoDB Schema
+## Database
+
+Use only Indiekit's Collection API (https://getindiekit.com/api/add-collection), so the plugin works on MongoDB and SQLite, and only the part the MongoDB driver shares, so it also works on 1.0.0-beta.32: no `aggregate`, `skip`, `$nin`, `$regex`, `$inc`, `$unset`, `$setOnInsert`, no `upsert` on an update, no `undefined` or `Date` in a document. `test/support/database.js` throws on all of these.
+
+`_id` is a UUID set by the plugin (`newId()`); documents written before 1.3.0 have an ObjectId. Pass any id from a request through `toId()`.
+
+Indiekit opens the database after `init()`, so `Indiekit.database` is read at each run, never in `init()`.
 
 ### Collection: rssFeeds
 ```javascript
 {
-  _id: ObjectId,
+  _id: String,
   url: String (unique),          // Feed URL
   title: String,                 // Feed title
   siteUrl: String,               // Site home page URL
   description: String,           // Feed description
   imageUrl: String,              // Feed icon/image
   enabled: Boolean,              // Active/paused
-  addedAt: Date,                 // When feed was added
-  lastFetchedAt: Date,           // Last sync time
+  addedAt: String,               // When feed was added
+  lastFetchedAt: String,         // Last sync time
   lastError: String,             // Last fetch error (if any)
   itemCount: Number              // Number of cached items
 }
@@ -145,13 +160,12 @@ Nunjucks templates for admin dashboard (not public-facing)
 
 **Indexes:**
 - `url: 1` (unique)
-- `enabled: 1`
 
 ### Collection: rssItems
 ```javascript
 {
-  _id: ObjectId,
-  feedId: ObjectId,              // Reference to rssFeeds._id
+  _id: String,
+  feedId: String,                // Reference to rssFeeds._id
   feedTitle: String,             // Denormalized feed title
   guid: String,                  // Item unique ID from feed
   title: String,                 // Item title
@@ -159,7 +173,7 @@ Nunjucks templates for admin dashboard (not public-facing)
   description: String,           // Summary/snippet
   content: String,               // Full HTML content
   author: String,                // Author name
-  pubDate: Date,                 // Publication date
+  pubDate: String,               // Publication date
   imageUrl: String,              // Featured image URL
   categories: [String],          // Tags/categories
   enclosure: {                   // Podcast/media attachment
@@ -167,7 +181,7 @@ Nunjucks templates for admin dashboard (not public-facing)
     type: String,
     length: Number
   },
-  fetchedAt: Date,               // When item was fetched
+  fetchedAt: String,             // When item was fetched
 
   // FreshRSS-specific metadata
   origin: {                      // Real source feed (for aggregators)
@@ -183,28 +197,22 @@ Nunjucks templates for admin dashboard (not public-facing)
 
 **Indexes:**
 - `feedId: 1, guid: 1` (unique)
-- `feedId: 1`
-- `pubDate: -1`
-- `fetchedAt: -1`
+- `pubDate: 1`
 
 ## Configuration
 
 ### Constructor Options (indiekit.config.js)
 ```javascript
-new RssEndpoint({
-  mountPath: "/rssapi",          // Endpoint path (default: /rssapi)
-  syncInterval: 900_000,         // Sync interval in ms (default: 15 min)
-  maxItemsPerFeed: 50,           // Max items per feed to cache (default: 50)
-  fetchTimeout: 10_000,          // Feed fetch timeout in ms (default: 10s)
-  maxConcurrentFetches: 3,       // Concurrent feed fetches (default: 3)
-  retentionDays: 30,             // Days to keep items (default: 30)
-  minItemsPerFeed: 10            // Newest items per feed kept regardless of age (default: 10)
-})
+plugins: ["@rmdes/indiekit-endpoint-rss"],
+"@rmdes/indiekit-endpoint-rss": {
+  maxItemsPerFeed: 50,
+},
 ```
+Options and defaults: `defaults` in `index.js`, described in the README.
 
 ### Environment Requirements
-- MongoDB database URL must be configured in Indiekit
-- No environment variables required by this plugin
+- A database, via Indiekit
+- `SECRET`, which Indiekit also needs, signs the token used to publish posts
 
 ### Feed Management
 Feeds are managed via admin UI or JSON API:
@@ -227,7 +235,7 @@ Feeds are managed via admin UI or JSON API:
 ### Integration Points
 - **Navigation:** Adds item to Indiekit sidebar (`navigationItems`)
 - **Shortcuts:** Adds shortcut to dashboard (`shortcutItems`)
-- **Database:** Requires MongoDB via `Indiekit.database`
+- **Database:** any Indiekit adapter, via `Indiekit.database`
 - **Locales:** Registers `locales/en.json` for i18n
 
 ### Usage with Other Plugins
@@ -237,7 +245,7 @@ Feeds are managed via admin UI or JSON API:
 ## Known Gotchas
 
 ### Date Handling
-**CRITICAL:** Dates MUST be stored as ISO strings (`new Date().toISOString()`), NOT Date objects:
+**CRITICAL:** All dates MUST be stored as ISO strings (`new Date().toISOString()`), NOT Date objects:
 - `addedAt: new Date().toISOString()` (fixed in 1.0.17)
 - `lastFetchedAt: new Date().toISOString()` (correct)
 - `fetchedAt: new Date().toISOString()` (correct)
@@ -247,11 +255,10 @@ after every string, so a mixed collection buries newly added feeds at the bottom
 of `{ addedAt: -1 }`. `normalizeLegacyFeedDates()` runs at the top of every sync
 and rewrites them; it is a no-op once converted.
 
-**Exception — `pubDate` is deliberately still a BSON `Date`.** `pruneOldItems()`
-compares it with `$lt` against a Date, and both the dashboard and the items API
-sort on it. Converting it needs a coordinated migration of every stored item, so
-it is left alone; `utils.js` `toISO()` normalizes it on the way out, which is why
-nothing ever reaches the Nunjucks `| date` filter as a Date.
+`pubDate` was a BSON `Date` until 1.3.0. `normalizeLegacyItemDates()` rewrites
+those too. Dates are compared as text, so an operand must be an ISO string: a
+`Date` matches nothing, with no error. `rss-client.js` returns only what any
+database can store (`storable()`).
 
 ## Publishing feed items as posts
 
@@ -296,10 +303,11 @@ Each of these was a real defect caught in review. Breaking one fails silently.
    `formatItem`'s sanitizing is on the API read path only. Every placeholder except
    `{{link}}` goes through `stripHtml`, and `{{content}}` through `sanitizeHtml`,
    which keeps `language-*` classes so Prism can still highlight code blocks.
-5. **`postedAt` is only ever an ISO string on success.** A null would make an item
-   immortal: `pruneOldItems` spares anything where the field exists.
+5. **`postedAt` is only ever an ISO string on success.** Null means
+   "not published": `resetPublishState` sets it, because the Collection API has
+   no `$unset`.
 6. **A published item is never pruned.** A feed that re-serves an old item would
-   otherwise publish it a second time months later.
+   otherwise publish it a second time months later. `clearResync` keeps it too.
 7. **The watermark is the backlog guard.** `publish.since` is stamped once, on first
    enable. Undated items are matched on `fetchedAt` instead, since a bare
    `$gt` on a null `pubDate` would exclude them forever.
@@ -321,8 +329,7 @@ When fetching from FreshRSS (Google Reader API format):
 - Flash messages use Indiekit's native notification banner (consumeFlashMessage helper)
 
 ### Duplicate Handling
-- Items are upserted with `{ feedId, guid }` unique index
-- Duplicate key errors (code 11000) are silently ignored
+- `syncFeed()` reads the guids a feed already has, and inserts only the others
 - If GUID is missing, plugin generates one from `feedUrl#timestamp`
 
 ### Pagination
@@ -350,6 +357,8 @@ When fetching from FreshRSS (Google Reader API format):
 | GET | `/api/items` | No | List items (JSON, paginated) |
 | GET | `/api/items/:id` | No | Get item (JSON) |
 | GET | `/api/status` | No | Sync status (JSON) |
+| GET | `/feed.json` | No | Newest items (JSON Feed) |
+| GET | `/subscriptions.opml` | No | Enabled feeds (OPML) |
 
 ## Dependencies
 
@@ -362,23 +371,10 @@ When fetching from FreshRSS (Google Reader API format):
 }
 ```
 
-## Startup Gate
-
-This plugin uses `@rmdes/indiekit-startup-gate` to defer background tasks until the host signals readiness (after Eleventy build completes). This prevents resource contention during the build.
-
-**Deferred:** `startSync()` — periodic RSS feed sync
-**Immediate:** Routes, indexes, collection registration
-
-See workspace CLAUDE.md for the full startup-gate pattern. Any new background tasks added to this plugin MUST be wrapped in `waitForReady()`.
-
 ## Development Notes
 
 ### Testing
-No automated tests. Manual testing against real feeds:
-- RSS 2.0: Standard blog feeds
-- Atom: GitHub releases, etc.
-- JSON Feed: jsonfeed.org examples
-- FreshRSS: Google Reader API format
+`npm test`. For anything touching the database, also run it on Indiekit with MongoDB and with SQLite.
 
 ### Error Handling
 - Feed fetch errors are logged but don't crash sync
@@ -390,12 +386,10 @@ No automated tests. Manual testing against real feeds:
 - Background sync runs every 15 minutes by default
 - Concurrency limited to 3 feeds at a time
 - Items older than 30 days are auto-pruned
-- Indexes on feedId, guid, pubDate for fast queries
 
 ### Future Enhancements
 - Homepage widget integration
 - Category filtering
 - Full-text search
-- Export to OPML
 - Favorite/bookmark items
 - Read/unread status

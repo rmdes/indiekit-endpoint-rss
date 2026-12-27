@@ -1,12 +1,17 @@
 # @rmdes/indiekit-endpoint-rss
 
-RSS feed reader endpoint for Indiekit. Aggregates multiple feeds, caches in MongoDB, displays on frontend.
+RSS feed reader endpoint for Indiekit. It follows feeds, keeps their latest items, and publishes them as open data. It can also create a post on your site from each new item.
+
+The plug-in collects and publishes. It does not add a page to your website: your theme does that, whatever it is built with. See [Show it on your website](#show-it-on-your-website).
+
+The feeds and their items are public. Do not add a private feed, such as a paid subscription with a personal address. A password or key given as a parameter, as FreshRSS does, is not shown, but one inside the path cannot be recognised.
 
 ## Features
 
 - **Multi-Feed Aggregation** - Subscribe to unlimited RSS/Atom/JSON feeds
 - **Background Sync** - Automatic updates every 15 minutes (configurable)
-- **MongoDB Caching** - Fast access to cached feed items
+- **Open Data** - Latest items as JSON Feed and your feeds as OPML, for a website made with any tool
+- **Posts from Feeds** - Create a bookmark, note or article from each new item
 - **Admin Dashboard** - Add/remove feeds, view recent items, trigger manual sync
 - **Public JSON API** - Read-only endpoints for frontend display
 - **Feed Management** - Enable/disable feeds, view sync status and errors
@@ -26,25 +31,25 @@ npm install @rmdes/indiekit-endpoint-rss
 Add to your `indiekit.config.js`:
 
 ```javascript
-import RssEndpoint from "@rmdes/indiekit-endpoint-rss";
-
 export default {
-  plugins: [
-    new RssEndpoint({
-      mountPath: "/rssapi",          // Default: /rssapi
-      syncInterval: 900_000,         // 15 minutes (in milliseconds)
-      maxItemsPerFeed: 50,           // Max items per feed to cache
-      fetchTimeout: 10_000,          // 10 second timeout per feed
-      maxConcurrentFetches: 3,       // Parallel feed fetches
-      retentionDays: 30,             // Days to keep items
-      minItemsPerFeed: 10,           // Newest items always kept, whatever their age
-      maxPostsPerCycle: 10           // Max posts created per sync cycle
-    })
-  ],
-  // MongoDB database is REQUIRED
-  mongodbUrl: process.env.MONGODB_URL
+  plugins: ["@rmdes/indiekit-endpoint-rss"],
+  "@rmdes/indiekit-endpoint-rss": {
+    maxItemsPerFeed: 20,
+  },
 };
 ```
+
+| Option | Type | Description |
+| :--- | :--- | :--- |
+| `mountPath` | `string` | Path to the plug-in. _Optional_, defaults to `/rssapi`. |
+| `syncInterval` | `number` | Milliseconds between updates. _Optional_, defaults to `900000` (15 minutes). |
+| `maxItemsPerFeed` | `number` | How many items to read from each feed. _Optional_, defaults to `50`. |
+| `fetchTimeout` | `number` | Milliseconds to wait for a feed to answer. _Optional_, defaults to `10000`. |
+| `maxConcurrentFetches` | `number` | How many feeds to read at once. _Optional_, defaults to `3`. |
+| `retentionDays` | `number` | Days to keep an item. _Optional_, defaults to `30`. |
+| `minItemsPerFeed` | `number` | Newest items of each feed to keep whatever their age. Never less than `maxItemsPerFeed`. _Optional_, defaults to `10`. |
+| `maxPostsPerCycle` | `number` | How many posts to create from each feed at each update. _Optional_, defaults to `10`. |
+| `postIntervalMs` | `number` | Milliseconds to wait between two posts. _Optional_, defaults to `5000`. |
 
 ## Usage
 
@@ -59,7 +64,8 @@ Navigate to `/rssapi` (or your configured `mountPath`) to access the admin dashb
 - Remove feeds
 - View recent items
 - Manual sync trigger
-- Clear cache and re-sync
+- Clear cache and re-sync (items published as posts are kept)
+- Create posts from a feed, under **Feed settings**
 
 ### Adding Feeds
 
@@ -76,52 +82,109 @@ curl -X POST https://yoursite.com/rssapi/api/feeds \
   -d '{"url": "https://example.com/feed.xml"}'
 ```
 
-### Public API Endpoints
+## Data
 
-**List All Feeds:**
-```bash
-GET /rssapi/api/feeds
-```
+| Address | Format |
+| :--- | :--- |
+| `/rssapi/feed.json` | Latest items as [JSON Feed](https://jsonfeed.org). The site an item comes from is its author. `?limit=` sets how many, 50 by default and at most 200. |
+| `/rssapi/subscriptions.opml` | Enabled feeds as [OPML](https://opml.org), which feed readers import. A feed whose address has a password is left out. |
 
-**List Feed Items (Paginated):**
-```bash
-GET /rssapi/api/items?page=1&limit=20&feedId=FEED_ID&includeContent=true
-```
+The [JSON API](#api-reference) has more detail, and pages.
 
-**Get Single Item:**
-```bash
-GET /rssapi/api/items/:id
-```
+## Show it on your website
 
-**Sync Status:**
-```bash
-GET /rssapi/api/status
-```
+Read `feed.json` when your site builds, and rebuild it on a schedule: a new item in a feed you follow does not trigger a build the way your own do. Replace `https://indiekit.example` with the address of your Indiekit server.
 
-### Example: Display Items in Eleventy
+### Eleventy
 
-```javascript
-// _data/rssItems.js
+`_data/news.js`:
+
+```js
 export default async function () {
-  const response = await fetch("https://yoursite.com/rssapi/api/items?limit=10");
-  const data = await response.json();
-  return data.items;
+  const response = await fetch("https://indiekit.example/rssapi/feed.json");
+  if (!response.ok) throw new Error(`News: ${response.status}`);
+  return response.json();
 }
 ```
 
-```nunjucks
-<!-- index.njk -->
-<h2>Latest News</h2>
-{% for item in rssItems %}
-  <article>
-    <h3><a href="{{ item.link }}">{{ item.title }}</a></h3>
-    <p class="meta">{{ item.feedTitle }} - {{ item.pubDate | date("PPp") }}</p>
-    <p>{{ item.description }}</p>
-    {% if item.imageUrl %}
-      <img src="{{ item.imageUrl }}" alt="">
-    {% endif %}
-  </article>
+`news.njk`, in your content directory:
+
+```njk
+---
+title: News
+permalink: /news/
+---
+<ul>
+{% for post in news.items %}
+  <li>
+    <a href="{{ post.url }}">{{ post.title }}</a>, {{ post.authors[0].name }}
+    <p>{{ post.content_text }}</p>
+  </li>
 {% endfor %}
+</ul>
+```
+
+### Hugo
+
+`content/news.md`:
+
+```md
+---
+title: News
+layout: news
+---
+```
+
+`layouts/_default/news.html`:
+
+```go-html-template
+{{ define "main" }}
+{{ $url := "https://indiekit.example/rssapi/feed.json" }}
+{{ with try (resources.GetRemote $url) }}
+  {{ with .Err }}
+    {{ errorf "News: %s" . }}
+  {{ else with .Value }}
+    {{ $feed := . | transform.Unmarshal (dict "format" "json") }}
+    <ul>
+    {{ range $feed.items }}
+      <li>
+        <a href="{{ .url }}">{{ .title }}</a>, {{ (index .authors 0).name }}
+        <p>{{ .content_text }}</p>
+      </li>
+    {{ end }}
+    </ul>
+  {{ else }}
+    {{ errorf "News: nothing at %s" $url }}
+  {{ end }}
+{{ end }}
+{{ end }}
+```
+
+Hugo keeps what it downloads: build with `--ignoreCache`, or set `maxAge` for `getresource` under [caches](https://gohugo.io/configuration/caches/).
+
+### Jekyll
+
+Jekyll cannot read an address itself. Download the file before each build:
+
+```sh
+curl -fsS https://indiekit.example/rssapi/feed.json -o _data/news.json
+```
+
+`news.html`:
+
+```liquid
+---
+title: News
+permalink: /news/
+---
+<ul>
+{% for post in site.data.news.items %}
+  <li>
+    <a href="{{ post.url }}">{{ post.title | escape }}</a>, {{ post.authors[0].name | escape }}
+    <p>{{ post.content_text | escape }}</p>
+  </li>
+{% endfor %}
+</ul>
 ```
 
 ## Supported Feed Formats
@@ -154,7 +217,7 @@ https://freshrss.example.com/api/greader.php/reader/api/0/stream/contents/readin
 
 ### GET /api/feeds
 
-List all feeds.
+List all feeds. A password or key in the address of a feed is not shown.
 
 **Response:**
 ```json
@@ -277,8 +340,8 @@ Get sync status and statistics.
 ## Requirements
 
 - **Indiekit** >= 1.0.0-beta.25
-- **MongoDB** database
-- **Node.js** >= 20
+- **Database:** any [database adapter](https://getindiekit.com/api/add-collection) Indiekit offers
+- **Node.js** >= 22.1
 
 ## License
 

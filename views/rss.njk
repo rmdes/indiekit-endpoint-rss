@@ -293,6 +293,10 @@
           target: "_blank"
         }) }}
       </div>
+      <ul>
+        <li><code>GET {{ mountPath }}/feed.json</code> - {{ __("rss.items") }} (JSON Feed)</li>
+        <li><code>GET {{ mountPath }}/subscriptions.opml</code> - {{ __("rss.feeds") }} (OPML)</li>
+      </ul>
     {% endcall %}
   {% endif %}
 
@@ -349,7 +353,7 @@
   // Handle clear & re-sync
   document.getElementById('clear-resync-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
-    if (!confirm('This will delete all cached items and re-fetch them from feeds. Continue?')) return;
+    if (!confirm('This will delete the cached items, except those published as posts, and re-fetch them from feeds. Continue?')) return;
 
     const form = e.target;
     const submitBtn = form.querySelector('button[type="submit"]');

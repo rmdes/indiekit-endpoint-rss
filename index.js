@@ -5,9 +5,9 @@ import path from "node:path";
 import { dashboardController } from "./lib/controllers/dashboard.js";
 import { feedsController } from "./lib/controllers/feeds.js";
 import { itemsController } from "./lib/controllers/items.js";
+import { openFormatsController } from "./lib/controllers/open-formats.js";
 import { statusController } from "./lib/controllers/status.js";
 import { startSync, stopSync } from "./lib/sync.js";
-import { waitForReady } from "@rmdes/indiekit-startup-gate";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -128,6 +128,10 @@ export default class RssEndpoint {
     // Status API (read-only)
     router.get("/api/status", statusController.status);
 
+    // The same data in open formats, for themes and other software
+    router.get("/feed.json", openFormatsController.items);
+    router.get("/subscriptions.opml", openFormatsController.feeds);
+
     this._routesPublic = router;
     return router;
   }
@@ -135,9 +139,12 @@ export default class RssEndpoint {
   init(Indiekit) {
     Indiekit.addEndpoint(this);
 
-    // Add MongoDB collections
-    Indiekit.addCollection("rssFeeds");
-    Indiekit.addCollection("rssItems");
+    // Add collections
+    Indiekit.addCollection("rssFeeds", [{ key: { url: 1 }, unique: true }]);
+    Indiekit.addCollection("rssItems", [
+      { key: { feedId: 1, guid: 1 }, unique: true },
+      { key: { pubDate: 1 } },
+    ]);
 
     // Store config in application for controller access
     Indiekit.config.application.rssConfig = this.options;
@@ -146,17 +153,10 @@ export default class RssEndpoint {
     // Store database getter for controller access
     Indiekit.config.application.getRssDb = () => Indiekit.database;
 
-    // Start background sync if database is available
-    if (Indiekit.config.application.mongodbUrl) {
-      this._stopGate = waitForReady(
-        () => startSync(Indiekit, this.options),
-        { label: "RSS" },
-      );
-    }
+    startSync(Indiekit, this.options);
   }
 
   destroy() {
-    this._stopGate?.();
     stopSync();
   }
 }

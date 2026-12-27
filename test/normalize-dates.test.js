@@ -1,36 +1,29 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { normalizeLegacyFeedDates } from "../lib/sync.js";
+import {
+  normalizeLegacyFeedDates,
+  normalizeLegacyItemDates,
+} from "../lib/sync.js";
+import { createApplication } from "./support/database.js";
 
 /**
- * Fake feeds collection supporting just the { $type: "date" } filter the
- * normalization uses, plus updateOne applied in place.
- * @param {Array} feeds - Seed feed documents
- * @returns {Object} Fake collection plus a peek at the stored docs
+ * A collection
+ * @param {string} name - Collection name
+ * @param {Array} seed - Seed documents
+ * @returns {object} Collection plus a peek at the stored docs
  */
-function makeFeedsCollection(feeds) {
-  const docs = feeds.map((feed, index) => ({ _id: index + 1, ...feed }));
+function makeCollection(name, seed) {
+  const collection = createApplication({
+    [name]: seed.map((doc, index) => ({ _id: `${index + 1}`, ...doc })),
+  })
+    .getRssDb()
+    .collection(name);
 
-  return {
-    collection: {
-      find: (query) => ({
-        toArray: async () => {
-          const wanted = query.addedAt?.$type;
-          return docs.filter((doc) =>
-            wanted === "date" ? doc.addedAt instanceof Date : true,
-          );
-        },
-      }),
-      updateOne: async (filter, update) => {
-        const doc = docs.find((entry) => entry._id === filter._id);
-        Object.assign(doc, update.$set);
-        return { modifiedCount: 1 };
-      },
-    },
-    docs: () => docs,
-  };
+  return { collection, docs: () => collection.docs };
 }
+
+const makeFeedsCollection = (seed) => makeCollection("rssFeeds", seed);
 
 test("rewrites legacy Date values as ISO strings", async () => {
   const when = new Date("2026-06-01T19:19:51.693Z");
@@ -68,5 +61,23 @@ test("converts only the legacy rows in a mixed collection", async () => {
   assert.ok(
     docs().every((doc) => typeof doc.addedAt === "string"),
     "every addedAt must end up a string",
+  );
+});
+
+test("rewrites the pubDate of every item stored as a Date", async () => {
+  // More than one batch, among items already converted and undated ones
+  const { collection, docs } = makeCollection("rssItems", [
+    { pubDate: "2026-08-01T00:00:00.000Z" },
+    { pubDate: null },
+    ...Array.from({ length: 250 }, () => ({
+      pubDate: new Date("2026-06-01T00:00:00.000Z"),
+    })),
+  ]);
+
+  assert.equal(await normalizeLegacyItemDates(collection), 250);
+  assert.equal(await normalizeLegacyItemDates(collection), 0);
+  assert.equal(docs()[1].pubDate, null);
+  assert.ok(
+    docs().slice(2).every((doc) => doc.pubDate === "2026-06-01T00:00:00.000Z"),
   );
 });

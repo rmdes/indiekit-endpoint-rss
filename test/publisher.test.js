@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { mintToken, postToMicropub } from "../lib/publisher.js";
+import { createApplication } from "./support/database.js";
 
 test("mintToken signs a create-scoped token with the site secret", async () => {
   process.env.SECRET = "test-secret-value";
@@ -72,59 +73,18 @@ test("postToMicropub throws with status and body on failure", async () => {
 import { publishPending, watermarkFor } from "../lib/publisher.js";
 
 /**
- * Fake items collection supporting the selection filter and $set/$inc updates.
+ * An items collection
  * @param {Array} items - Seed items
  * @returns {object} Collection plus a peek at the docs
  */
 function makeItems(items) {
-  const docs = items.map((item, index) => ({ _id: index + 1, ...item }));
+  const collection = createApplication({
+    rssItems: items.map((item, index) => ({ _id: `${index + 1}`, ...item })),
+  })
+    .getRssDb()
+    .collection("rssItems");
 
-  return {
-    collection: {
-      find: (query) => ({
-        sort: () => ({
-          limit: (n) => ({
-            toArray: async () =>
-              docs
-                .filter((doc) => {
-                  if (query.feedId && doc.feedId !== query.feedId) return false;
-                  if (query.postedAt?.$exists === false && "postedAt" in doc)
-                    return false;
-                  if (query.postSkipped?.$ne === true && doc.postSkipped === true)
-                    return false;
-                  if (query.pubDate?.$gt && !(doc.pubDate > query.pubDate.$gt))
-                    return false;
-                  if (query.$or) {
-                    const matches = query.$or.some((clause) => {
-                      if (clause.pubDate === null) {
-                        return (
-                          (doc.pubDate === null || doc.pubDate === undefined) &&
-                          new Date(doc.fetchedAt) > new Date(clause.fetchedAt.$gt)
-                        );
-                      }
-                      return doc.pubDate > clause.pubDate.$gt;
-                    });
-                    if (!matches) return false;
-                  }
-                  return true;
-                })
-                .slice(0, n),
-          }),
-        }),
-      }),
-      updateOne: async (filter, update) => {
-        const doc = docs.find((entry) => entry._id === filter._id);
-        Object.assign(doc, update.$set);
-        if (update.$inc) {
-          for (const [key, by] of Object.entries(update.$inc)) {
-            doc[key] = (doc[key] || 0) + by;
-          }
-        }
-        return { modifiedCount: 1 };
-      },
-    },
-    docs: () => docs,
-  };
+  return { collection, docs: () => collection.docs };
 }
 
 const feed = {
@@ -136,7 +96,7 @@ const feed = {
     content: "{{description}}",
     linkProperty: "bookmark-of",
     status: "draft",
-    since: new Date("2026-01-01T00:00:00.000Z"),
+    since: "2026-01-01T00:00:00.000Z",
   },
 };
 
@@ -147,7 +107,7 @@ const pending = (n) =>
     title: `Item ${i}`,
     link: `https://example.com/${i}`,
     description: "Summary",
-    pubDate: new Date("2026-06-01T00:00:00.000Z"),
+    pubDate: "2026-06-01T00:00:00.000Z",
   }));
 
 const baseOptions = {
@@ -209,8 +169,7 @@ test("a 4xx is permanent and is not retried", async () => {
 
   assert.equal(result.published, 0);
   assert.equal(docs()[0].postSkipped, true);
-  // Critical: a failed item must not carry postedAt at all, not even null —
-  // pruneOldItems spares anything where the field exists.
+  // Critical: pruneOldItems never removes an item that carries postedAt.
   assert.equal("postedAt" in docs()[0], false);
   assert.match(docs()[0].postError, /400/);
 });
@@ -313,7 +272,7 @@ test("each item is posted with a freshly minted token", async () => {
 });
 
 test("an item with no pubDate still publishes, using fetchedAt", async () => {
-  const since = new Date("2026-01-01T00:00:00.000Z");
+  const since = "2026-01-01T00:00:00.000Z";
   const { collection, docs } = makeItems([
     {
       feedId: "a",
@@ -339,7 +298,7 @@ test("an item with no pubDate still publishes, using fetchedAt", async () => {
 test("an undated item fetched before the watermark is not published", async () => {
   // The watermark must still hold for undated items, or enabling publishing
   // would replay the whole undated backlog.
-  const since = new Date("2026-06-01T00:00:00.000Z");
+  const since = "2026-06-01T00:00:00.000Z";
   const { collection, docs } = makeItems([
     {
       feedId: "a",
@@ -402,7 +361,7 @@ import { pendingQuery } from "../lib/publisher.js";
 test("pendingQuery excludes what has already been published or given up on", () => {
   const query = pendingQuery({ _id: "a", publish: { enabled: true } });
 
-  assert.deepEqual(query.postedAt, { $exists: false });
+  assert.equal(query.postedAt, null);
   assert.deepEqual(query.postSkipped, { $ne: true });
   assert.equal(query.$or, undefined, "no watermark means no date filter");
 });
@@ -414,34 +373,34 @@ test("pendingQuery honours the watermark on both dated and undated items", () =>
   // Two branches: a real date after the watermark, or no date at all falling
   // back to when the item entered the cache.
   assert.deepEqual(query.$or, [
-    { pubDate: { $gt: new Date(since) } },
+    { pubDate: { $gt: since } },
     { pubDate: null, fetchedAt: { $gt: since } },
   ]);
 });
 
-test("each operand matches the BSON type its field is stored as", () => {
-  // This is the check that would have caught the bug that shipped in 1.1.3.
-  // pubDate is a BSON Date (rss-client builds real Dates, pruneOldItems
-  // compares against one); fetchedAt is an ISO string like every other date
-  // here. MongoDB orders by type before value, so a Date is never $gt a
-  // String — passing the ISO string to pubDate matched nothing at all, with
-  // no error, no log and no item touched.
-  const query = pendingQuery({
+test("the watermark is text, as both dates it is compared with are", () => {
+  // A database only compares values of one type: a Date here would match
+  // nothing, with no error to show for it.
+  const since = "2026-01-01T00:00:00.000Z";
+  const [dated, undated] = pendingQuery({
     _id: "a",
-    publish: { enabled: true, since: "2026-01-01T00:00:00.000Z" },
+    publish: { enabled: true, since },
+  }).$or;
+
+  assert.equal(dated.pubDate.$gt, since);
+  assert.equal(undated.fetchedAt.$gt, since);
+});
+
+test("a post answered without an address is still recorded as posted", async () => {
+  const { collection, docs } = makeItems(pending(1));
+
+  const result = await publishPending(feed, collection, {
+    ...baseOptions,
+    postImpl: async () => null,
   });
 
-  const [dated, undated] = query.$or;
-
-  assert.ok(
-    dated.pubDate.$gt instanceof Date,
-    "pubDate is a BSON Date, so its operand must be a Date",
-  );
-  assert.equal(
-    typeof undated.fetchedAt.$gt,
-    "string",
-    "fetchedAt is an ISO string, so its operand must be a string",
-  );
+  assert.equal(result.published, 1);
+  assert.equal(docs()[0].postUrl, null);
 });
 
 test("an existing post is updated, not created a second time", async () => {

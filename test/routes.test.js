@@ -24,7 +24,7 @@ test("public routes are registered once too", () => {
   const [first, second] = readTwice(endpoint, "routesPublic");
 
   assert.equal(first, second);
-  assert.equal(first.stack.length, 4, "4 public routes, registered once");
+  assert.equal(first.stack.length, 6, "6 public routes, registered once");
 });
 
 test("two instances do not share a router", () => {

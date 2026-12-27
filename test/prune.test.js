@@ -2,86 +2,29 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { pruneOldItems } from "../lib/sync.js";
+import { createApplication } from "./support/database.js";
 
 const DAY_MS = 86_400_000;
-const daysAgo = (n) => new Date(Date.now() - n * DAY_MS);
+const daysAgo = (n) => new Date(Date.now() - n * DAY_MS).toISOString();
 
 /**
- * Minimal in-memory stand-in for the two MongoDB collections.
- *
- * It reproduces the BSON comparison rules that matter here: a null or missing
- * pubDate compares lower than any Date, and sorts last under { pubDate: -1 }.
+ * The two collections, seeded with items
  * @param {Array} items - Seed items, given an _id in order
- * @returns {Object} Fake collections plus a peek at what survived
+ * @returns {object} Collections, and what survived
  */
 function makeCollections(items) {
-  const docs = items.map((item, index) => ({ _id: index + 1, ...item }));
-  const feeds = [...new Set(docs.map((doc) => doc.feedId))].map((id) => ({
-    _id: id,
-  }));
+  const docs = items.map((item, index) => ({ _id: `${index + 1}`, ...item }));
+  const db = createApplication({
+    rssItems: docs,
+    rssFeeds: [...new Set(docs.map((doc) => doc.feedId))].map((_id) => ({ _id })),
+  }).getRssDb();
+  const itemsCollection = db.collection("rssItems");
 
-  const matches = (doc, query) =>
-    Object.entries(query).every(([field, condition]) => {
-      const value = doc[field] ?? null;
-      if (
-        condition === null ||
-        condition instanceof Date ||
-        typeof condition !== "object"
-      ) {
-        return value === condition;
-      }
-      return Object.entries(condition).every(([operator, operand]) => {
-        switch (operator) {
-          case "$lt":
-            return value < operand; // null coerces low, as in BSON
-          case "$ne":
-            return value !== operand;
-          case "$nin":
-            return !operand.includes(value);
-          case "$exists":
-            return (field in doc) === operand;
-          default:
-            throw new Error(`unsupported operator: ${operator}`);
-        }
-      });
-    });
-
-  const itemsCollection = {
-    find(query) {
-      let found = docs.filter((doc) => matches(doc, query));
-      return {
-        sort() {
-          found = [...found].sort(
-            (a, b) => (b.pubDate?.getTime() ?? 0) - (a.pubDate?.getTime() ?? 0),
-          );
-          return this;
-        },
-        limit(n) {
-          found = found.slice(0, n);
-          return this;
-        },
-        project() {
-          return this;
-        },
-        toArray: async () => found,
-      };
-    },
-    async deleteMany(query) {
-      const doomed = docs.filter((doc) => matches(doc, query));
-      for (const doc of doomed) docs.splice(docs.indexOf(doc), 1);
-      return { deletedCount: doomed.length };
-    },
-    async countDocuments(query) {
-      return docs.filter((doc) => matches(doc, query)).length;
-    },
+  return {
+    itemsCollection,
+    feedsCollection: db.collection("rssFeeds"),
+    remaining: () => itemsCollection.docs,
   };
-
-  const feedsCollection = {
-    find: () => ({ toArray: async () => feeds }),
-    updateOne: async () => ({ modifiedCount: 1 }),
-  };
-
-  return { itemsCollection, feedsCollection, remaining: () => docs };
 }
 
 test("keeps a whole low-traffic feed whose backlog predates the cutoff", async () => {
@@ -115,12 +58,12 @@ test("prunes only what exceeds the per-feed floor", async () => {
   // The survivors are the newest ten, not an arbitrary ten.
   assert.deepEqual(
     remaining().map((doc) => doc._id),
-    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+    ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"],
   );
 });
 
 test("never prunes undated items", async () => {
-  // pubDate: null sorts below any Date, so a bare $lt would sweep these up.
+  // pubDate: null is no date: it must not count as an old one.
   const { itemsCollection, feedsCollection, remaining } = makeCollections(
     Array.from({ length: 15 }, () => ({ feedId: "a", pubDate: null })),
   );
@@ -175,22 +118,17 @@ test("never prunes an item that has already been published", async () => {
   );
 });
 
-test("postedAt: null counts as existing, not absent", async () => {
-  // A field explicitly set to null still exists in MongoDB, so { $exists:
-  // false } must not match it. If a failure path ever records postedAt:
-  // null, this keeps such an item from being pruned as if it were untouched.
+test("an item whose publishing was reset is pruned like any other", async () => {
+  // Resetting sets postedAt to null: the Collection API has no $unset.
   const { itemsCollection, feedsCollection, remaining } = makeCollections([
     ...Array.from({ length: 12 }, () => ({ feedId: "a", pubDate: daysAgo(400) })),
-    { feedId: "a", pubDate: daysAgo(400), postedAt: null },
+    { feedId: "a", pubDate: daysAgo(401), postedAt: null },
   ]);
 
   await pruneOldItems(itemsCollection, feedsCollection, 30, 10);
 
-  assert.equal(
-    remaining().some((doc) => "postedAt" in doc),
-    true,
-    "an item with postedAt: null must survive, same as one already published",
-  );
+  assert.equal(remaining().length, 10);
+  assert.ok(remaining().every((doc) => !("postedAt" in doc)));
 });
 
 test("the retention floor is derived from what a sync can store", async () => {

@@ -2,18 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { runSync } from "../lib/sync.js";
+import { createApplication } from "./support/database.js";
 
 /**
- * Minimal fake Mongo-ish db exercising the exact call shapes runSync makes:
- * createIndexes, normalizeLegacyFeedDates, the enabled-feeds scan, syncFeed's
- * per-feed error path (RSS fetch is mocked to fail, so item upsert is never
- * reached), publishPending's pending-item query, and pruneOldItems' keep-list
- * query.
- *
- * Feed "a"'s publishPending query (the one carrying `postedAt`) throws, to
- * simulate a DB hiccup happening inside publishPending itself, outside its
- * own per-item try/catch. Feed "b" has one real pending item and is expected
- * to publish normally regardless.
+ * Two publishing feeds. Reading the items of feed "a" that wait to be published
+ * throws, outside the per-item try/catch of publishPending. Feed "b" has one
+ * pending item, and must publish it regardless.
  */
 function makeDb() {
   const feeds = [
@@ -23,66 +17,27 @@ function makeDb() {
 
   const items = [
     {
-      _id: 1,
+      _id: "1",
       feedId: "b",
       guid: "g0",
       title: "Item 0",
       link: "https://example.com/0",
       description: "Summary",
-      pubDate: new Date("2026-06-01T00:00:00.000Z"),
+      pubDate: "2026-06-01T00:00:00.000Z",
     },
   ];
 
-  const feedsCollection = {
-    find(query = {}) {
-      if ("addedAt" in query) return { toArray: async () => [] };
-      // Both { enabled: true } and the prune step's { } want every feed here.
-      return { toArray: async () => feeds };
-    },
-    createIndex: async () => {},
-    updateOne: async () => ({ modifiedCount: 1 }),
+  const db = createApplication({ rssFeeds: feeds, rssItems: items }).getRssDb();
+  const itemsCollection = db.collection("rssItems");
+  const find = itemsCollection.find.bind(itemsCollection);
+  itemsCollection.find = (query) => {
+    if (query.feedId === "a" && "postedAt" in query) {
+      throw new Error("db unavailable");
+    }
+    return find(query);
   };
 
-  const itemsCollection = {
-    createIndex: async () => {},
-    find(query) {
-      // publishPending's pending-item query always carries `postedAt`; the
-      // prune step's keep-list query is bare `{ feedId }`. Only the former
-      // is where we inject the failure, so prune for feed "a" is unaffected.
-      if (query.feedId === "a" && "postedAt" in query) {
-        throw new Error("db unavailable");
-      }
-
-      const matches = items.filter((item) => {
-        if (item.feedId !== query.feedId) return false;
-        if ("postedAt" in query && "postedAt" in item) return false;
-        return true;
-      });
-
-      return {
-        sort: () => ({
-          limit: (n) => ({
-            toArray: async () => matches.slice(0, n),
-            project: () => ({
-              toArray: async () => matches.slice(0, n).map((item) => ({ _id: item._id })),
-            }),
-          }),
-        }),
-      };
-    },
-    updateOne: async (filter, update) => {
-      const item = items.find((entry) => entry._id === filter._id);
-      if (item && update.$set) Object.assign(item, update.$set);
-      return { modifiedCount: 1 };
-    },
-    deleteMany: async () => ({ deletedCount: 0 }),
-    countDocuments: async () => items.length,
-  };
-
-  return {
-    collection: (name) => (name === "rssFeeds" ? feedsCollection : itemsCollection),
-    items,
-  };
+  return { ...db, items: itemsCollection.docs };
 }
 
 test("one feed's publish failure does not stop another feed's publish or the prune", async () => {

@@ -240,6 +240,20 @@ test("the public list of feeds does not show passwords", async () => {
   ]);
 });
 
+test("feed.json leaves out the items of a disabled feed", async () => {
+  const application = createApplication({
+    rssFeeds: [feed, { ...feed, _id: "off", url: "https://off.example/feed", enabled: false }],
+    rssItems: [item(1), item(2, { feedId: "off" })],
+  });
+  const ids = async () =>
+    JSON.parse((await call(openFormatsController.items, application)).body).items.map(({ id }) => id);
+
+  assert.deepEqual(await ids(), ["1"]);
+
+  application.getRssDb().collection("rssFeeds").docs[0].enabled = false;
+  assert.deepEqual(await ids(), []);
+});
+
 test("the open formats answer 503 without a database", async () => {
   const application = { getRssDb: () => undefined };
   assert.equal((await call(openFormatsController.items, application)).statusCode, 503);
